@@ -80,6 +80,168 @@ TexturSatz LiesMaterial(const Pakete& p, const std::string& pfad) {
     return t;
 }
 
+// ------------------------------------------------------------
+//  Verzeichnisse fuer die Rueckfaelle der Materialsuche. Sie werden erst
+//  gebaut, wenn ein Material sonst keine Farbtextur haette, einmal je Spiel.
+// ------------------------------------------------------------
+struct MaterialIndex {
+    std::map<std::string, std::vector<std::string>> nachStamm;   // Name ohne Endung, "_" und Gross/klein -> .material
+    std::map<std::string, std::vector<std::string>> textur;      // Dateiname (klein) -> .dds
+    std::map<std::string, std::vector<std::string>> nachGto;     // klein(mGtoMaterial) -> mDefMaterial aus ALLEN Actors
+};
+
+std::string Stamm(const std::string& name) {
+    std::string s = Klein(OhneEndung(Blatt(name)));
+    s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+    return s;
+}
+
+const MaterialIndex& Verzeichnis(const Pakete& p) {
+    static std::map<std::wstring, MaterialIndex> alle;
+    const auto it = alle.find(p.Ordner());
+    if (it != alle.end()) return it->second;
+    MaterialIndex& x = alle[p.Ordner()];
+    for (const PakEintrag& e : p.Eintraege()) {
+        const std::string k = Klein(e.name);
+        if (EndetMit(k, ".material")) x.nachStamm[Stamm(e.name)].push_back(e.name);
+        else if (EndetMit(k, ".dds")) x.textur[Blatt(k)].push_back(e.name);
+        else if (EndetMit(k, ".actor.xml") && (Enthaelt(k, "/characters/") || Enthaelt(k, "/cinematics/") || Enthaelt(k, "/handheld/"))) {
+            std::vector<uint8_t> roh;
+            std::string f;
+            if (!p.Lies(e.name, roh, f)) continue;
+            for (const std::string& block : XmlWerte(std::string(roh.begin(), roh.end()), "ActorMaterialMapping")) {
+                const std::vector<std::string> def = XmlWerte(block, "mDefMaterial"), gm = XmlWerte(block, "mGtoMaterial");
+                if (def.empty() || gm.empty() || def[0].empty() || Enthaelt(Klein(def[0]), "debug_default")) continue;
+                std::vector<std::string>& l = x.nachGto[Klein(gm[0])];
+                if (std::find(l.begin(), l.end(), def[0]) == l.end()) l.push_back(def[0]);
+            }
+        }
+    }
+    return x;
+}
+
+// Aus mehreren gleichnamigen Dateien die, deren Ordner am laengsten mit dem der Figur uebereinstimmt.
+std::string Naechste(const std::vector<std::string>& l, const std::string& ordner) {
+    std::string beste;
+    size_t laenge = 0;
+    const std::string o = Klein(ordner);
+    for (const std::string& a : l) {
+        const std::string k = Klein(a);
+        size_t n = 0;
+        while (n < o.size() && n < k.size() && o[n] == k[n]) ++n;
+        if (beste.empty() || n > laenge) { beste = a; laenge = n; }
+    }
+    return beste;
+}
+
+// Die Modelle der Zwischensequenzen nennen Texturen in voller Aufloesung, die nicht
+// ausgeliefert sind ("marisBroodHead_d"). Im Paket liegt nur die Spielfassung
+// ("marisBroodHead_game_d", "bailOrganaHeadGame_d"). Ersetzt fehlende Namen im Text.
+std::string MitSpieltexturen(const Pakete& p, const MaterialIndex& x, std::string text, const std::string& ordner) {
+    size_t pos = 0;
+    while ((pos = text.find(".dds\"", pos)) != std::string::npos) {
+        const size_t a = text.rfind('"', pos);
+        if (a == std::string::npos) break;
+        const std::string pfad = text.substr(a + 1, pos + 4 - a - 1);
+        size_t weiter = pos + 5;
+        if (!p.Hat(pfad)) {
+            const std::string stamm = Klein(OhneEndung(Blatt(pfad)));
+            const size_t u = stamm.rfind('_');
+            std::vector<std::string> namen = { stamm };
+            if (u != std::string::npos)
+                for (const char* g : { "_game", "game" }) namen.push_back(stamm.substr(0, u) + g + stamm.substr(u));
+            for (const std::string& n : namen) {
+                const auto it = x.textur.find(n + ".dds");
+                if (it == x.textur.end()) continue;
+                const std::string neu = Naechste(it->second, ordner);
+                text.replace(a + 1, pfad.size(), neu);
+                weiter = a + 1 + neu.size() + 1;
+                break;
+            }
+        }
+        pos = weiter;
+    }
+    return text;
+}
+
+// Letzte Rueckfaelle fuer ein Material ohne Farbtextur.
+TexturSatz SucheErsatz(const Pakete& p, const FigurEintrag& f, const std::string& gm, const std::string& zugeordnet,
+                       const std::vector<std::string>& materialDateien, const std::string& eingebettet, std::string& quelle) {
+    const MaterialIndex& x = Verzeichnis(p);
+    auto nimm = [&](const std::string& datei) -> TexturSatz {
+        TexturSatz t = LiesMaterial(p, datei);
+        if (!t.farbe.empty()) quelle = datei;
+        return t;
+    };
+    // Zuordnung der Figur und die anderer Actors fuer dieses GTO-Material (Kopien ohne eigenen Actor, Testszenen)
+    std::vector<std::string> defs;
+    if (!zugeordnet.empty() && !Enthaelt(Klein(zugeordnet), "debug_default")) defs.push_back(zugeordnet);
+    const auto g = x.nachGto.find(Klein(gm));
+    if (g != x.nachGto.end()) defs.insert(defs.end(), g->second.begin(), g->second.end());
+    // Im Ordner der Figur eine .material mit demselben Teilbuchstaben (RebelCommandoA -> rebelGuerillaA_mat)
+    if (gm.size() > 2 && materialDateien.size() > 1) {
+        const char ende = static_cast<char>(std::tolower(static_cast<unsigned char>(gm.back())));
+        const char vor = gm[gm.size() - 2];
+        std::string treffer;
+        int zahl = 0;
+        for (const std::string& m : materialDateien) {
+            std::string s = Stamm(m);
+            if (EndetMit(s, "mat")) s.resize(s.size() - 3);
+            if (!s.empty() && s.back() == ende) { treffer = m; ++zahl; }
+        }
+        if (zahl == 1 && ende >= 'a' && ende <= 'f' && vor >= 'a' && vor <= 'z' && gm.back() >= 'A' && gm.back() <= 'F') {
+            TexturSatz t = nimm(treffer);
+            if (!t.farbe.empty()) return t;
+            // Umbenannter Ordner: die .material nennt noch die alten Texturen, daneben liegen <name>_c/_n/_sira.dds
+            std::string name = Klein(OhneEndung(Blatt(treffer)));
+            if (EndetMit(name, "_mat")) name.resize(name.size() - 4);
+            auto textur = [&](const char* endung) {
+                const auto it = x.textur.find(name + endung);
+                return it == x.textur.end() ? std::string() : Naechste(it->second, f.ordner);
+            };
+            t.farbe = textur("_c.dds");
+            if (!t.farbe.empty()) {
+                t.normal = textur("_n.dds");
+                t.glanz = textur("_sira.dds");
+                quelle = treffer;
+                return t;
+            }
+        }
+    }
+    for (const std::string& d : defs) {
+        if (p.Hat(d)) { TexturSatz t = nimm(d); if (!t.farbe.empty()) return t; }
+    }
+    // Die genannte .material fehlt: gleicher Name an anderer Stelle, ohne "cine_" oder als "vign_" (Spielfassung)
+    for (const std::string& d : defs) {
+        const std::string s = Stamm(d);
+        std::vector<std::string> namen = { s };
+        if (s.compare(0, 4, "cine") == 0) { namen.push_back(s.substr(4)); namen.push_back("vign" + s.substr(4)); }
+        for (const std::string& n : namen) {
+            const auto it = x.nachStamm.find(n);
+            if (it == x.nachStamm.end()) continue;
+            TexturSatz t = nimm(Naechste(it->second, f.ordner));
+            if (!t.farbe.empty()) return t;
+        }
+    }
+    // Die GTO nennt das Material selbst ("player-starkillerClonePlayerHead" -> starkillerClonePlayerHead.material);
+    // nur bei langen Namen, "lambert1" oder "blinn4" heissen ueberall anders.
+    {
+        const size_t strich = gm.rfind('-');
+        const std::string teil = Stamm(strich == std::string::npos ? gm : gm.substr(strich + 1));
+        const auto it = x.nachStamm.find(teil);
+        if (teil.size() >= 12 && it != x.nachStamm.end()) {
+            TexturSatz t = nimm(Naechste(it->second, f.ordner));
+            if (!t.farbe.empty()) return t;
+        }
+    }
+    // Eingebettetes Material mit den Spielfassungen der Texturen
+    if (!eingebettet.empty()) {
+        TexturSatz t = LiesMaterialText(p, MitSpieltexturen(p, x, eingebettet, f.ordner));
+        if (!t.farbe.empty()) { quelle = "(embedded in GTO, in-game textures)"; return t; }
+    }
+    return TexturSatz();
+}
+
 } // namespace
 
 std::vector<std::string> XmlWerte(const std::string& text, const std::string& tag) {
@@ -490,6 +652,9 @@ std::map<std::string, TexturSatz> LoeseMaterialien(const Pakete& p, const FigurE
                 }
             }
         }
+        // Modell mit nur einem Material und einer einzigen .material im Ordner (Waffen, deren
+        // Material im ausgelieferten Spiel fehlt): die ist es.
+        if (mat.empty() && gtoMaterialien.size() == 1 && materialDateien.size() == 1) mat = materialDateien[0];
         TexturSatz t;
         if (!mat.empty()) t = LiesMaterial(p, mat);
         // Rueckfall TFU1: das in der GTO eingebettete Material
@@ -500,6 +665,12 @@ std::map<std::string, TexturSatz> LoeseMaterialien(const Pakete& p, const FigurE
                 t = e;
                 quelle = "(embedded in GTO)";
             }
+        }
+        if (t.farbe.empty()) {
+            std::string q;
+            const std::string& daten = (eingebettet != nullptr && mi < eingebettet->size()) ? (*eingebettet)[mi] : std::string();
+            const TexturSatz e = SucheErsatz(p, f, gm, it != zuordnung.end() ? it->second : std::string(), materialDateien, daten, q);
+            if (!e.farbe.empty()) { t = e; quelle = q; }
         }
         if (protokoll != nullptr)
             protokoll->push_back(gm + " -> " + (quelle.empty() ? std::string("(no material file)") : quelle) +

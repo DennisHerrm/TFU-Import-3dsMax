@@ -1,5 +1,6 @@
 #include "tfu_anim.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -166,6 +167,142 @@ bool AnimClip::Lies(const std::vector<uint8_t>& d, std::string& fehler) {
             return false;
         }
     }
+    return true;
+}
+
+namespace {
+
+struct Lage { double m[16]; };
+
+Lage Mal(const Lage& a, const Lage& b) {
+    Lage r;
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) {
+            double s = 0.0;
+            for (int k = 0; k < 4; ++k) s += a.m[i * 4 + k] * b.m[k * 4 + j];
+            r.m[i * 4 + j] = s;
+        }
+    return r;
+}
+
+// Umkehrung einer starren Lage (Drehung + Verschiebung)
+Lage Umkehr(const Lage& a) {
+    Lage r = {};
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) r.m[i * 4 + j] = a.m[j * 4 + i];
+    for (int j = 0; j < 3; ++j) r.m[12 + j] = -(a.m[12] * r.m[j] + a.m[13] * r.m[4 + j] + a.m[14] * r.m[8 + j]);
+    r.m[15] = 1.0;
+    return r;
+}
+
+Lage AusFeld(const float f[16]) {
+    Lage r;
+    for (int i = 0; i < 16; ++i) r.m[i] = f[i];
+    r.m[3] = r.m[7] = r.m[11] = 0.0;
+    r.m[15] = 1.0;
+    return r;
+}
+
+// Zeilen = Spalten der ueblichen Rotationsmatrix (wie BasePoseMatrices)
+void DrehungInLage(const double q[4], Lage& l) {
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    l.m[0] = 1 - 2 * (y * y + z * z); l.m[1] = 2 * (x * y + z * w); l.m[2] = 2 * (x * z - y * w);
+    l.m[4] = 2 * (x * y - z * w); l.m[5] = 1 - 2 * (x * x + z * z); l.m[6] = 2 * (y * z + x * w);
+    l.m[8] = 2 * (x * z + y * w); l.m[9] = 2 * (y * z - x * w); l.m[10] = 1 - 2 * (x * x + y * y);
+}
+
+void DrehungAusLage(const Lage& l, float aus[4]) {
+    const double a = l.m[0], b = l.m[5], c = l.m[10];
+    double q[4];
+    if (a + b + c > 0.0) {
+        const double s = std::sqrt(a + b + c + 1.0) * 2.0;
+        q[3] = 0.25 * s; q[0] = (l.m[6] - l.m[9]) / s; q[1] = (l.m[8] - l.m[2]) / s; q[2] = (l.m[1] - l.m[4]) / s;
+    } else if (a > b && a > c) {
+        const double s = std::sqrt(1.0 + a - b - c) * 2.0;
+        q[3] = (l.m[6] - l.m[9]) / s; q[0] = 0.25 * s; q[1] = (l.m[1] + l.m[4]) / s; q[2] = (l.m[8] + l.m[2]) / s;
+    } else if (b > c) {
+        const double s = std::sqrt(1.0 + b - a - c) * 2.0;
+        q[3] = (l.m[8] - l.m[2]) / s; q[0] = (l.m[1] + l.m[4]) / s; q[1] = 0.25 * s; q[2] = (l.m[6] + l.m[9]) / s;
+    } else {
+        const double s = std::sqrt(1.0 + c - a - b) * 2.0;
+        q[3] = (l.m[1] - l.m[4]) / s; q[0] = (l.m[8] + l.m[2]) / s; q[1] = (l.m[6] + l.m[9]) / s; q[2] = 0.25 * s;
+    }
+    const double n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    for (int i = 0; i < 4; ++i) aus[i] = static_cast<float>(n > 1e-12 ? q[i] / n : (i == 3 ? 1.0 : 0.0));
+}
+
+// Lokale Lage einer Spur bei Bild b (zwischen den Keys wie in Max: gerade / Kugelbogen).
+Lage SpurBei(const AnimSpur& s, const Lage& ruhe, int b) {
+    Lage l = ruhe;
+    const size_t n = s.keys.size();
+    size_t k1 = 0;
+    while (k1 < n && s.keys[k1] <= b) ++k1;
+    const size_t k0 = k1 ? k1 - 1 : 0;
+    if (k1 >= n) k1 = n - 1;
+    const double u = (k1 > k0 && b > s.keys[k0]) ? static_cast<double>(b - s.keys[k0]) / (s.keys[k1] - s.keys[k0]) : 0.0;
+    if (s.hatR) {
+        double p[4], q[4], d = 0.0;
+        for (size_t j = 0; j < 4; ++j) { p[j] = s.r[k0 * 4 + j]; q[j] = s.r[k1 * 4 + j]; d += p[j] * q[j]; }
+        if (d < 0.0) { d = -d; for (double& x : q) x = -x; }
+        double a = 1.0 - u, e = u;
+        if (d < 0.9995) {
+            const double w = std::acos(d), si = std::sin(w);
+            a = std::sin((1.0 - u) * w) / si;
+            e = std::sin(u * w) / si;
+        }
+        double r[4], len = 0.0;
+        for (int j = 0; j < 4; ++j) { r[j] = p[j] * a + q[j] * e; len += r[j] * r[j]; }
+        len = std::sqrt(len);
+        if (len > 1e-9) for (double& x : r) x /= len;
+        DrehungInLage(r, l);
+    }
+    if (s.hatT) for (size_t j = 0; j < 3; ++j) l.m[12 + j] = s.t[k0 * 3 + j] * (1.0 - u) + s.t[k1 * 3 + j] * u;
+    return l;
+}
+
+} // namespace
+
+bool HilfsspurenAnHuefte(const AnimClip& c) {
+    const uint32_t kGewicht[2] = { 0xbb4ce2e6u, 0x8cc2ac77u };     // lUpperLegWeight[0], rUpperLegWeight[0]
+    for (const AnimSpur& s : c.spuren) {
+        if ((s.crc != kGewicht[0] && s.crc != kGewicht[1]) || !s.hatT || s.keys.empty()) continue;
+        return s.t[0] * s.t[0] + s.t[1] * s.t[1] + s.t[2] * s.t[2] > 0.06f * 0.06f;
+    }
+    return false;
+}
+
+bool HilfsspurAnsBein(AnimClip& c, uint32_t crcHilf, uint32_t crcBein, const float ruheHilf[16], const float ruheBein[16]) {
+    AnimSpur* hilf = nullptr;
+    const AnimSpur* bein = nullptr;
+    for (AnimSpur& s : c.spuren) {
+        if (s.keys.empty()) continue;
+        if (s.crc == crcHilf) hilf = &s;
+        else if (s.crc == crcBein) bein = &s;
+    }
+    if (hilf == nullptr) return false;
+    const Lage amBein = AusFeld(ruheHilf), beinRuhe = AusFeld(ruheBein);
+    const Lage anHuefte = Mal(amBein, beinRuhe);
+    // Keys beider Spuren: die Lage am Bein aendert sich auch, wenn sich nur das Bein dreht.
+    std::vector<uint16_t> keys = hilf->keys;
+    if (bein != nullptr) {
+        keys.insert(keys.end(), bein->keys.begin(), bein->keys.end());
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    }
+    AnimSpur neu;
+    neu.crc = hilf->crc;
+    neu.f0 = hilf->f0;
+    neu.f1 = hilf->f1;
+    neu.hatT = neu.hatR = true;
+    neu.keys = keys;
+    neu.t.resize(keys.size() * 3);
+    neu.r.resize(keys.size() * 4);
+    for (size_t k = 0; k < keys.size(); ++k) {
+        const Lage b = bein != nullptr ? SpurBei(*bein, beinRuhe, keys[k]) : beinRuhe;
+        const Lage l = Mal(SpurBei(*hilf, anHuefte, keys[k]), Umkehr(b));
+        for (size_t j = 0; j < 3; ++j) neu.t[k * 3 + j] = static_cast<float>(l.m[12 + j]);
+        DrehungAusLage(l, &neu.r[k * 4]);
+    }
+    *hilf = std::move(neu);
     return true;
 }
 

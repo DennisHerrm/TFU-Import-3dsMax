@@ -21,6 +21,7 @@
 #define IDC_ANIMFENSTER     1023
 #define IDC_SPIEL1          1024   // Umschalter TFU 1
 #define IDC_SPIEL2          1025   // Umschalter TFU 2
+#define IDC_WAFFEN          1026   // Waffen mit importieren
 
 // Animationsfenster
 #define IDD_ANIMATIONEN     102

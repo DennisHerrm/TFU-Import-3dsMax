@@ -77,6 +77,7 @@ struct Fenster {
     size_t anzahl[kKategorien] = {};
     int kategorie = 0;
     bool statisch = false;
+    bool waffen = true;                 // Waffen mit importieren
     bool importiert = false;
     std::wstring status;
     bool statusFehler = false;
@@ -209,7 +210,7 @@ void MerkeAnker(Fenster& f) {
         { IDC_TAB0, kL | kO }, { IDC_TAB0 + 1, kL | kO }, { IDC_TAB0 + 2, kL | kO }, { IDC_TAB0 + 3, kL | kO }, { IDC_TAB0 + 4, kL | kO },
         { IDC_STATISCH, kO | kR }, { IDC_SUCHE_LABEL, kL | kO }, { IDC_SUCHE, kL | kO | kR }, { IDC_ANZAHL, kO | kR },
         { IDC_LISTE, kL | kO | kR | kU }, { IDC_DETAIL, kL | kR | kU }, { IDC_FUSS, kL | kR | kU },
-        { IDC_ANIMFENSTER, kR | kU }, { IDOK, kR | kU }, { IDCANCEL, kR | kU },
+        { IDC_WAFFEN, kR | kU }, { IDC_ANIMFENSTER, kR | kU }, { IDOK, kR | kU }, { IDCANCEL, kR | kU },
     };
     RECT c{};
     GetClientRect(f.h, &c);
@@ -317,6 +318,7 @@ void Bedienbarkeit(Fenster& f) {
     EnableWindow(GetDlgItem(f.h, IDC_SUCHE), liste);
     EnableWindow(GetDlgItem(f.h, IDC_LISTE), liste);
     EnableWindow(GetDlgItem(f.h, IDOK), liste && Auswahl(f) >= 0);
+    EnableWindow(GetDlgItem(f.h, IDC_WAFFEN), liste);
     EnableWindow(GetDlgItem(f.h, IDC_ANIMFENSTER), liste);
     InvalidateRect(GetDlgItem(f.h, IDOK), nullptr, FALSE);
 }
@@ -430,6 +432,7 @@ void Importiere(Fenster& f) {
     HCURSOR alt = SetCursor(LoadCursor(nullptr, IDC_WAIT));
     std::wstring bericht;
     ImportOptionen o;
+    o.waffen = f.waffen;
     const bool ok = ImportiereFigur(*f.pakete, fi, o, bericht);
     SetCursor(alt);
     if (ok) f.importiert = true;
@@ -470,6 +473,7 @@ void Einrichten(Fenster& f) {
     MerkeAnker(f);
     f.kategorie = std::clamp(_wtoi(LiesEinstellung(L"Kategorie").c_str()), 0, kKategorien - 1);
     f.statisch = LiesEinstellung(L"StatischeTeile") == L"1";
+    f.waffen = LiesEinstellung(L"Waffen") != L"0";
     f.spiel = AktivesSpiel();
     WaehleSpiel(f, f.spiel);
     SetFocus(GetDlgItem(f.h, f.katalog != nullptr ? IDC_SUCHE : IDC_DURCHSUCHEN));
@@ -516,7 +520,7 @@ INT_PTR Verarbeite(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (d->CtlType == ODT_BUTTON) {
             const int id = static_cast<int>(d->CtlID);
             const bool betont = (id >= IDC_TAB0 && id < IDC_TAB0 + kKategorien && id - IDC_TAB0 == f->kategorie) ||
-                                (id == IDC_STATISCH && f->statisch) || id == IDOK ||
+                                (id == IDC_STATISCH && f->statisch) || (id == IDC_WAFFEN && f->waffen) || id == IDOK ||
                                 (id == IDC_SPIEL1 && f->spiel == 1) || (id == IDC_SPIEL2 && f->spiel == 2);
             tfu2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, betont);
         }
@@ -584,6 +588,13 @@ INT_PTR Verarbeite(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 f->statisch = !f->statisch;
                 SchreibeEinstellung(L"StatischeTeile", f->statisch ? L"1" : L"0");
                 FuelleListe(*f);
+            }
+            return TRUE;
+        case IDC_WAFFEN:
+            if (code == BN_CLICKED) {
+                f->waffen = !f->waffen;
+                SchreibeEinstellung(L"Waffen", f->waffen ? L"1" : L"0");
+                InvalidateRect(GetDlgItem(h, IDC_WAFFEN), nullptr, FALSE);
             }
             return TRUE;
         case IDC_SUCHE:

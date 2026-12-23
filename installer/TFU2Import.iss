@@ -18,7 +18,7 @@
 ; ============================================================================
 
 #ifndef AppVer
-  #define AppVer "0.3.2"
+  #define AppVer "0.4.0"
 #endif
 #ifndef PaketDir
   #define PaketDir "..\dist\paket\TFU2Import"

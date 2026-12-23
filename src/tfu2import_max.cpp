@@ -17,6 +17,7 @@
 #include "tfu_anim.h"
 #include "tfu_gto.h"
 #include "tfu_model.h"
+#include "tfu_waffen.h"
 
 #include <MeshNormalSpec.h>
 #include <iskin.h>
@@ -24,6 +25,8 @@
 #include <bitmap.h>
 #include <modstack.h>
 #include <notetrck.h>
+#include <ilayer.h>
+#include <ilayermanager.h>
 #include <maxscript/maxscript.h>
 
 #include <algorithm>
@@ -32,7 +35,6 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
-#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -284,9 +286,11 @@ struct AnimationAus {
     ~AnimationAus() { ResumeAnimate(); if (vorher) AnimateOn(); }
 };
 
-// Knochen, die im Spielmodell an der Huefte haengen, in der Animation aber
-// am Oberschenkel (gemessen an den Maya-XML-Clips: holster und
-// UpperLegWeight[0]). Mit der Hierarchie der Animation folgen sie dem Bein.
+// Knochen, die im Spielmodell an der Huefte haengen, in den Clips aus TFU1
+// aber am Oberschenkel (gemessen an den Maya-XML-Clips: holster und
+// UpperLegWeight[0]). In Max haengen sie am Bein - viele Clips haben fuer sie
+// keine Spur, dann muessen sie ihm folgen. Clips aus TFU2 beziehen die Spuren
+// auf die Huefte; WandleHilfsspuren rechnet sie um.
 const char* const kUmhaengen[][2] = {
     { "holster[1]", "lUpperLeg[0]" }, { "holster[0]", "rUpperLeg[0]" },
     { "lUpperLegWeight[0]", "lUpperLeg[0]" }, { "rUpperLegWeight[0]", "rUpperLeg[0]" },
@@ -329,31 +333,42 @@ Matrix3 BlickKorrektur(const tfu::Modell& m, const std::vector<Matrix3>& weltSpi
     return k;
 }
 
+bool FrischeController(Interface* ip, INode* n, Control*& rot, Control*& pos);
+
+// Drehung eines Knotens gegen die gewollte Lage (groesster Unterschied der Zeilen)
+bool Verdreht(INode* n, const Matrix3& soll) {
+    const Matrix3 ist = n->GetNodeTM(0);
+    float d = 0.0f;
+    for (int i = 0; i < 3; ++i) d = std::max(d, Length(ist.GetRow(i) - soll.GetRow(i)));
+    return d > 1e-4f;
+}
+
+// Reihenfolge, in der jeder Eltern vor seinen Kindern steht.
+std::vector<int> ElternZuerst(const std::vector<int>& eltern) {
+    const size_t n = eltern.size();
+    std::vector<int> tiefe(n, 0), folge(n);
+    for (size_t i = 0; i < n; ++i) {
+        folge[i] = static_cast<int>(i);
+        size_t schritte = 0;
+        for (int e = eltern[i]; e >= 0 && schritte < n; e = eltern[static_cast<size_t>(e)]) ++schritte;
+        tiefe[i] = static_cast<int>(schritte);
+    }
+    std::stable_sort(folge.begin(), folge.end(), [&](int a, int b) { return tiefe[static_cast<size_t>(a)] < tiefe[static_cast<size_t>(b)]; });
+    return folge;
+}
+
 Skelett BaueSkelett(Interface* ip, const tfu::Modell& m, const tfu::FigurEintrag& f, float mass, const std::string& id) {
     Skelett s;
     const size_t n = m.knochen.size();
     s.knoten.assign(n, nullptr);
     s.weltSpiel.resize(n);
     s.eltern.resize(n);
-    // Weltlagen im Spielraum (Kind * Eltern); die Eltern stehen in der Datei vorn.
-    std::vector<int> reihenfolge;
-    {
-        std::vector<int> tiefe(n, -1);
-        std::function<int(int)> t = [&](int i) -> int {
-            if (tiefe[static_cast<size_t>(i)] >= 0) return tiefe[static_cast<size_t>(i)];
-            const int e = m.knochen[static_cast<size_t>(i)].eltern;
-            tiefe[static_cast<size_t>(i)] = 0;
-            tiefe[static_cast<size_t>(i)] = (e < 0) ? 0 : t(e) + 1;
-            return tiefe[static_cast<size_t>(i)];
-        };
-        for (size_t i = 0; i < n; ++i) { t(static_cast<int>(i)); reihenfolge.push_back(static_cast<int>(i)); }
-        std::stable_sort(reihenfolge.begin(), reihenfolge.end(), [&](int a, int b) { return tiefe[static_cast<size_t>(a)] < tiefe[static_cast<size_t>(b)]; });
-    }
-    for (int i : reihenfolge) {
+    // Weltlagen im Spielraum (Kind * Eltern), mit den Eltern der Datei
+    for (size_t i = 0; i < n; ++i) s.eltern[i] = m.knochen[i].eltern;
+    for (int i : ElternZuerst(s.eltern)) {
         const tfu::Knochen& b = m.knochen[static_cast<size_t>(i)];
         const Matrix3 lokal = AusFeld(b.lokal);
         s.weltSpiel[static_cast<size_t>(i)] = (b.eltern >= 0) ? lokal * s.weltSpiel[static_cast<size_t>(b.eltern)] : lokal;
-        s.eltern[static_cast<size_t>(i)] = b.eltern;
     }
     for (const auto& u : kUmhaengen) {
         const int k = m.KnochenNachName(u[0]), e = m.KnochenNachName(u[1]);
@@ -389,19 +404,28 @@ Skelett BaueSkelett(Interface* ip, const tfu::Modell& m, const tfu::FigurEintrag
         node->SetUserPropString(MSTR(_T("tfu2_crc")), M(crc));
         s.knoten[i] = node;
     }
-    // Erst einhaengen, dann die Weltlage setzen (Eltern vor Kind).
+    // Erst einhaengen, dann die Weltlage setzen. Eltern vor Kind heisst hier: nach den
+    // Eltern in Max. Mit der Folge der Datei kam ein umgehaengter Hilfsknochen vor
+    // seinem Oberschenkel dran und wanderte mit ihm weg (Leia, Juno: 13,9 cm).
     for (size_t i = 0; i < n; ++i) {
         if (s.knoten[i] == nullptr) continue;
         const int e = s.eltern[i];
         if (e >= 0 && s.knoten[static_cast<size_t>(e)] != nullptr) s.knoten[static_cast<size_t>(e)]->AttachChild(s.knoten[i], 0);
     }
-    for (int i : reihenfolge) {
+    for (int i : ElternZuerst(s.eltern)) {
         INode* node = s.knoten[static_cast<size_t>(i)];
         if (node == nullptr) continue;
         Matrix3 w = s.weltSpiel[static_cast<size_t>(i)] * a;
         const Point3 t = w.GetRow(3);
         w.SetRow(3, Point3(t.x * mass, t.y * mass, t.z * mass));
         node->SetNodeTM(0, w);
+        // Steht ein Knochen genau auf 90 Grad (Gimbal Lock, rWeapon[0] des Sturmtrupplers aus
+        // TFU1), verliert der Euler-Controller bis zu 0,8 Grad. Dann ein Quaternion-Controller.
+        if (Verdreht(node, w)) {
+            Control *rot = nullptr, *pos = nullptr;
+            if (FrischeController(ip, node, rot, pos)) node->SetNodeTM(0, w);
+            Log("Knochen %s: Quaternion-Controller wegen Gimbal Lock%s", m.knochen[static_cast<size_t>(i)].name.c_str(), Verdreht(node, w) ? " - bleibt verdreht" : "");
+        }
         // Ruhelage LOKAL im Spielraum, bezogen auf den Eltern in Max - fuer die Animation.
         const int e = s.eltern[static_cast<size_t>(i)];
         Matrix3 lokal = s.weltSpiel[static_cast<size_t>(i)];
@@ -647,6 +671,195 @@ std::string ZielId(Interface* ip) {
     return beste ? NodeProp(beste, _T("tfu2_id")) : std::string();
 }
 
+// Knoten auf einen (neuen oder vorhandenen) Layer legen
+void AufLayer(const std::string& name, const std::vector<INode*>& knoten) {
+    Interface13* ip13 = GetCOREInterface13();
+    ILayerManager* lm = ip13 ? ip13->GetLayerManager() : nullptr;
+    if (lm == nullptr || knoten.empty()) return;
+    MSTR n = M(name);
+    ILayer* l = lm->GetLayer(n);
+    if (l == nullptr) l = lm->CreateLayer(n);
+    if (l == nullptr) return;
+    for (INode* k : knoten) if (k != nullptr) l->AddToLayer(k);
+}
+
+void Kennzeichne(INode* n, const std::string& id, const tfu::FigurEintrag& f) {
+    n->SetUserPropString(MSTR(_T("tfu2_id")), M(id));
+    n->SetUserPropString(MSTR(_T("tfu2_figur")), M(f.gto));
+    n->SetUserPropInt(MSTR(_T("tfu2_spiel")), f.spiel);
+}
+
+// Materialien aufloesen, Texturen ablegen und den Meshes zuweisen.
+struct MaterialZahl { size_t materialien = 0, texturen = 0; int slot = 0; };
+
+void SetzeMaterialien(Interface* ip, const tfu::Pakete& p, const tfu::FigurEintrag& f, const tfu::Modell& m,
+                      const std::vector<INode*>& knoten, MaterialZahl& z) {
+    std::vector<std::string> prot;
+    const auto saetze = tfu::LoeseMaterialien(p, f, m.materialien, &prot, &m.materialDaten);
+    for (const std::string& zeile : prot) Log("Material %s", zeile.c_str());
+    const std::wstring cache = Ablage() + L"\\textures";
+    CreateDirectoryW(cache.c_str(), nullptr);
+    std::map<std::string, Mtl*> fertig;
+    for (size_t i = 0; i < m.meshes.size(); ++i) {
+        if (knoten[i] == nullptr) continue;
+        const std::string& gm = m.meshes[i].material;
+        auto it = fertig.find(gm);
+        if (it == fertig.end()) {
+            const auto st = saetze.find(gm);
+            tfu::TexturSatz ts;
+            if (st != saetze.end()) ts = st->second;
+            auto platte = [&](const std::string& a, bool normal) -> std::wstring {
+                if (a.empty()) return std::wstring();
+                std::string fe;
+                const std::wstring w = tfu::TexturAufPlatte(p, a, normal, cache, fe);
+                if (w.empty()) Log("Textur FEHLER %s", fe.c_str());
+                else ++z.texturen;
+                return w;
+            };
+            Mtl* mtl = BaueMaterial(ip, KurzName(gm), platte(ts.farbe, false), platte(ts.normal, true), platte(ts.glanz, false), ts.alpha);
+            it = fertig.emplace(gm, mtl).first;
+            if (mtl != nullptr) {
+                ++z.materialien;
+                if (z.slot < 24) ip->PutMtlToMtlEditor(mtl, z.slot++);
+            }
+        }
+        if (it->second != nullptr) knoten[i]->SetMtl(it->second);
+    }
+}
+
+// ------------------------------------------------------------
+//  Waffen
+//
+//  Im Spiel haengt die Waffe starr an einem Handknochen; in Max bekommt sie
+//  einen Skin mit genau diesem Knochen (wie alle anderen Meshes der Figur).
+//  Lichtschwerter bekommen ihre Klinge: weisser Kern und ein additiver
+//  Schein in der Farbe des Spiels, von saber_start bis saber_end.
+// ------------------------------------------------------------
+tfu::Teilmesh KlingenMesh(const tfu::Klinge& k, float radius, float ueberstand) {
+    tfu::Teilmesh t;
+    const Point3 a(k.von[0], k.von[1], k.von[2]), b(k.bis[0], k.bis[1], k.bis[2]);
+    const float lang = Length(b - a);
+    if (lang < 0.01f) return t;
+    const Point3 r = (b - a) / lang;
+    Point3 u = std::fabs(r.x) < 0.9f ? Point3(1, 0, 0) : Point3(0, 0, 1);
+    u = Normalize(CrossProd(u, r));
+    const Point3 v = CrossProd(r, u);
+    // Profil entlang der Klinge: runde Enden, der Griff verdeckt das untere.
+    const int kRund = 5, kSeiten = 16;
+    std::vector<Point2> profil;                       // (Weg, Radius)
+    for (int i = 0; i <= kRund; ++i) {
+        const float w = 1.5707963f * static_cast<float>(i) / kRund;
+        profil.push_back(Point2(-ueberstand + radius * (1.0f - std::cos(w)), radius * std::sin(w)));
+    }
+    for (int i = 0; i <= kRund; ++i) {
+        const float w = 1.5707963f * static_cast<float>(i) / kRund;
+        profil.push_back(Point2(lang + ueberstand - radius * (1.0f - std::sin(w)), radius * std::cos(w)));
+    }
+    const int np = static_cast<int>(profil.size());
+    for (int i = 0; i < np; ++i) {
+        const float ds = profil[static_cast<size_t>(std::min(i + 1, np - 1))].x - profil[static_cast<size_t>(std::max(i - 1, 0))].x;
+        const float dr = profil[static_cast<size_t>(std::min(i + 1, np - 1))].y - profil[static_cast<size_t>(std::max(i - 1, 0))].y;
+        for (int s = 0; s <= kSeiten; ++s) {
+            const float w = 6.2831853f * static_cast<float>(s % kSeiten) / kSeiten;
+            const Point3 q = u * std::cos(w) + v * std::sin(w);
+            const Point3 o = a + r * profil[static_cast<size_t>(i)].x + q * std::max(0.0f, profil[static_cast<size_t>(i)].y);
+            Point3 n = (i == 0) ? -r : (i == np - 1) ? r : q * ds - r * dr;
+            n = Normalize(n);
+            for (int j = 0; j < 3; ++j) { t.pos.push_back(o[j]); t.nrm.push_back(n[j]); }
+            t.uv.push_back(static_cast<float>(s) / kSeiten);
+            t.uv.push_back(static_cast<float>(i) / static_cast<float>(np - 1));
+        }
+    }
+    const uint32_t z = static_cast<uint32_t>(kSeiten + 1);
+    for (uint32_t i = 0; i + 1 < static_cast<uint32_t>(np); ++i) {
+        for (uint32_t s = 0; s < static_cast<uint32_t>(kSeiten); ++s) {
+            const uint32_t e = i * z + s;
+            if (i > 0) { const uint32_t d[3] = { e, e + 1, e + z }; t.dreiecke.insert(t.dreiecke.end(), d, d + 3); }
+            if (i + 2 < static_cast<uint32_t>(np)) { const uint32_t d[3] = { e + 1, e + z + 1, e + z }; t.dreiecke.insert(t.dreiecke.end(), d, d + 3); }
+        }
+    }
+    return t;
+}
+
+Mtl* KlingenMaterial(const std::string& name, const Color& farbe, bool schein) {
+    StdMat2* m = NewDefaultStdMat();
+    if (m == nullptr) return nullptr;
+    MSTR mn = M(name);
+    m->SetName(mn);
+    m->SetAmbient(farbe, 0);
+    m->SetDiffuse(farbe, 0);
+    m->SetSelfIllum(1.0f, 0);
+    if (schein) {
+        m->SetOpacity(0.55f, 0);
+        m->SetTransparencyType(TRANSP_ADDITIVE);
+    }
+    return m;
+}
+
+size_t HaengeWaffenAn(Interface* ip, const tfu::Pakete& p, const tfu::FigurEintrag& f, const tfu::Modell& figur, const Skelett& s,
+                      const ImportOptionen& o, float mass, const std::string& id, MaterialZahl& zahl, std::string& namen) {
+    std::vector<std::string> prot;
+    const std::vector<tfu::WaffeEintrag> waffen = tfu::WaffenDer(p, f, &prot);
+    for (const std::string& z : prot) Log("Waffe: %s", z.c_str());
+    size_t angehaengt = 0;
+    std::vector<INode*> alle;
+    for (const tfu::WaffeEintrag& w : waffen) {
+        const int b = figur.KnochenNachName(w.knochen);
+        if (b < 0 || s.knoten[static_cast<size_t>(b)] == nullptr) { Log("Waffe %s: Knochen %s fehlt", w.actor.c_str(), w.knochen.c_str()); continue; }
+        tfu::Modell m;
+        std::vector<tfu::Klinge> klingen;
+        std::string fehler;
+        if (!tfu::LadeWaffe(p, w, m, klingen, fehler)) { Log("Waffe %s: %s", w.actor.c_str(), fehler.c_str()); continue; }
+        // Waffenraum -> Knochen -> Spielraum der (gedrehten) Bindepose
+        const Matrix3 lage = AusFeld(w.lage) * s.weltSpiel[static_cast<size_t>(b)];
+        std::string kurz = tfu::Blatt(w.actor);
+        kurz = kurz.substr(0, kurz.find('.'));
+        const std::string basis = f.name + "_" + kurz + (w.knochen.compare(0, 7, "lWeapon") == 0 ? "_left" : "");
+        auto starr = [&](INode* n, const tfu::Teilmesh& t) {
+            Kennzeichne(n, id, f);
+            alle.push_back(n);
+            bool haut = false;
+            if (o.skin) {
+                tfu::Teilmesh e;                       // nur die Gewichte: alles an diesen Knochen
+                e.pos = t.pos;
+                e.knochen.assign(t.Vertices() * 4, -1);
+                e.gewicht.assign(t.Vertices() * 4, 0.0f);
+                for (size_t v = 0; v < t.Vertices(); ++v) { e.knochen[v * 4] = b; e.gewicht[v * 4] = 1.0f; }
+                size_t g = 0;
+                haut = BaueSkin(ip, n, e, s, g);
+            }
+            if (!haut) s.knoten[static_cast<size_t>(b)]->AttachChild(n, 1);
+        };
+        std::vector<INode*> knoten(m.meshes.size(), nullptr);
+        for (size_t i = 0; i < m.meshes.size(); ++i) {
+            char nr[16];
+            std::snprintf(nr, sizeof nr, "%02zu", i);
+            knoten[i] = BaueMesh(ip, m.meshes[i], basis + "_" + nr, mass, lage);
+            if (knoten[i] != nullptr) starr(knoten[i], m.meshes[i]);
+        }
+        if (o.texturen && !m.meshes.empty()) SetzeMaterialien(ip, p, tfu::AlsFigur(p, w), m, knoten, zahl);
+        for (size_t i = 0; i < klingen.size(); ++i) {
+            const std::string nr = klingen.size() > 1 ? std::to_string(i + 1) : std::string();
+            const Color farbe(w.farbe[0], w.farbe[1], w.farbe[2]);
+            for (int schein = 0; schein < 2; ++schein) {
+                const tfu::Teilmesh t = KlingenMesh(klingen[i], schein ? 0.030f : 0.012f, schein ? 0.015f : 0.0f);
+                INode* n = BaueMesh(ip, t, basis + (schein ? "_glow" : "_blade") + nr, mass, lage);
+                if (n == nullptr) continue;
+                starr(n, t);
+                if (Mtl* mtl = KlingenMaterial(schein ? "saber_glow_" + w.farbName : std::string("saber_blade"), schein ? farbe : Color(1, 1, 1), schein != 0))
+                    n->SetMtl(mtl);
+                if (schein) n->SetCastShadows(0);
+            }
+        }
+        ++angehaengt;
+        namen += (namen.empty() ? "" : ", ") + kurz;
+        Log("Waffe %s an %s: %zu Meshes, %zu Klingen%s%s%s%s", kurz.c_str(), w.knochen.c_str(), m.meshes.size(), klingen.size(),
+            w.schwert ? ", Farbe " : "", w.farbName.c_str(), w.farbQuelle.empty() ? "" : " aus ", w.farbQuelle.c_str());
+    }
+    AufLayer(f.name + " - weapons", alle);
+    return angehaengt;
+}
+
 // Alle Knochen einer Figur (Knoten mit dieser Kennung und einem CRC).
 std::vector<INode*> KnochenMitId(Interface* ip, const std::string& id) {
     std::vector<INode*> aus;
@@ -707,9 +920,7 @@ bool ImportiereFigur(const tfu::Pakete& p, const tfu::FigurEintrag& f, const Imp
         if (meshKnoten[i] != nullptr) {
             verts += t.Vertices();
             tris += t.dreiecke.size() / 3;
-            meshKnoten[i]->SetUserPropString(MSTR(_T("tfu2_id")), M(id));
-            meshKnoten[i]->SetUserPropString(MSTR(_T("tfu2_figur")), M(f.gto));
-            meshKnoten[i]->SetUserPropInt(MSTR(_T("tfu2_spiel")), f.spiel);
+            Kennzeichne(meshKnoten[i], id, f);
         }
         Log("Mesh %2zu %-28s %-48s %6zu Vertices %6zu Dreiecke", i, t.name.c_str(), t.material.c_str(), t.Vertices(), t.dreiecke.size() / 3);
     }
@@ -722,55 +933,26 @@ bool ImportiereFigur(const tfu::Pakete& p, const tfu::FigurEintrag& f, const Imp
         }
     }
 
-    // Materialien
-    size_t materialien = 0, texturen = 0;
-    if (o.texturen) {
-        std::vector<std::string> prot;
-        const auto saetze = tfu::LoeseMaterialien(p, f, m.materialien, &prot, &m.materialDaten);
-        for (const std::string& z : prot) Log("Material %s", z.c_str());
-        const std::wstring cache = Ablage() + L"\\textures";
-        CreateDirectoryW(cache.c_str(), nullptr);
-        std::map<std::string, Mtl*> fertig;
-        int slot = 0;
-        for (size_t i = 0; i < m.meshes.size(); ++i) {
-            if (meshKnoten[i] == nullptr) continue;
-            const std::string& gm = m.meshes[i].material;
-            auto it = fertig.find(gm);
-            if (it == fertig.end()) {
-                const auto st = saetze.find(gm);
-                tfu::TexturSatz ts;
-                if (st != saetze.end()) ts = st->second;
-                auto platte = [&](const std::string& a, bool normal) -> std::wstring {
-                    if (a.empty()) return std::wstring();
-                    std::string fe;
-                    const std::wstring w = tfu::TexturAufPlatte(p, a, normal, cache, fe);
-                    if (w.empty()) Log("Textur FEHLER %s", fe.c_str());
-                    else ++texturen;
-                    return w;
-                };
-                Mtl* mtl = BaueMaterial(ip, KurzName(gm), platte(ts.farbe, false), platte(ts.normal, true), platte(ts.glanz, false), ts.alpha);
-                it = fertig.emplace(gm, mtl).first;
-                if (mtl != nullptr) {
-                    ++materialien;
-                    if (slot < 24) ip->PutMtlToMtlEditor(mtl, slot++);
-                }
-            }
-            if (it->second != nullptr) meshKnoten[i]->SetMtl(it->second);
-        }
-    }
+    // Materialien und Waffen
+    MaterialZahl zahl;
+    if (o.texturen) SetzeMaterialien(ip, p, f, m, meshKnoten, zahl);
+    size_t waffen = 0;
+    std::string waffenNamen;
+    if (o.waffen && bones > 0) waffen = HaengeWaffenAn(ip, p, f, m, s, o, mass, id, zahl, waffenNamen);
 
-    // Alles in eine Gruppe von Ebenen? Einfacher: Auswahl auf das Ergebnis.
+    // Auswahl auf das Ergebnis.
     ip->ClearNodeSelection(FALSE);
     for (INode* n : meshKnoten) if (n) ip->SelectNode(n, 0);
     ip->EnableSceneRedraw();
     theHold.Resume();
     ip->RedrawViews(ip->GetTime());
 
-    Log("Fertig: %zu Knochen, %zu Meshes (%zu Vertices, %zu Dreiecke), %zu mit Skin (%zu Vertices gewichtet), %zu Materialien, %zu Texturen",
-        bones, verts ? m.meshes.size() : 0, verts, tris, geskinnt, gewichtet, materialien, texturen);
-    char b[512];
-    std::snprintf(b, sizeof b, "%s: %zu bones, %zu meshes (%zu vertices, %zu triangles), %zu skinned, %zu materials, %zu textures",
-                  f.name.c_str(), bones, m.meshes.size(), verts, tris, geskinnt, materialien, texturen);
+    Log("Fertig: %zu Knochen, %zu Meshes (%zu Vertices, %zu Dreiecke), %zu mit Skin (%zu Vertices gewichtet), %zu Materialien, %zu Texturen, %zu Waffen",
+        bones, verts ? m.meshes.size() : 0, verts, tris, geskinnt, gewichtet, zahl.materialien, zahl.texturen, waffen);
+    char b[768];
+    std::snprintf(b, sizeof b, "%s: %zu bones, %zu meshes (%zu vertices, %zu triangles), %zu skinned, %zu materials, %zu textures%s%s",
+                  f.name.c_str(), bones, m.meshes.size(), verts, tris, geskinnt, zahl.materialien, zahl.texturen,
+                  waffen ? ", weapons: " : "", waffenNamen.c_str());
     bericht = tfu::Breit(b);
     return bones > 0 || verts > 0;
 }
@@ -816,7 +998,17 @@ struct Bein {
     INode* n = nullptr;
     Matrix3 ruhe;
     bool istWurzel = false;
+    bool daten = false;                 // Zahlenkanal, kein Knochen: bleibt in der Ruhelage
 };
+
+// "frame" und "shape_0..n" sind eigene Wurzeln ohne Haut und Kinder. TFU2 legt darin die
+// Bildnummer und die Gesichtsregler als Verschiebung ab - "frame" liefe 1 m je Bild davon
+// (bis 5 km) und verduerbe jedes "Zoom Extents".
+bool IstDatenkanal(INode* n) {
+    if (n->NumberOfChildren() > 0) return false;
+    const std::wstring name(n->GetName());
+    return name == L"frame" || name.compare(0, 6, L"shape_") == 0;
+}
 
 struct ZielSkelett {
     std::vector<Bein> knochen;
@@ -831,11 +1023,39 @@ bool HoleSkelett(Interface* ip, const std::string& idWunsch, ZielSkelett& z) {
         if (!MatrixAusText(NodeProp(n, _T("tfu2_rest")), b.ruhe)) continue;
         b.n = n;
         b.istWurzel = n->GetParentNode() == nullptr || n->GetParentNode()->IsRootNode();
+        b.daten = b.istWurzel && IstDatenkanal(n);
         z.nachCrc[static_cast<uint32_t>(std::strtoul(NodeProp(n, _T("tfu2_crc")).c_str(), nullptr, 16))] = z.knochen.size();
         z.knochen.push_back(b);
         if (z.figur.empty()) z.figur = NodeProp(n, _T("tfu2_figur"));
     }
     return !z.knochen.empty();
+}
+
+// Spuren der Hilfsknochen, die sich auf die Huefte beziehen (Clips aus TFU2), auf
+// den Oberschenkel umrechnen - dort haengen sie in Max (kUmhaengen).
+size_t WandleHilfsspuren(tfu::AnimClip& c, const ZielSkelett& z) {
+    if (!tfu::HilfsspurenAnHuefte(c)) return 0;
+    auto finde = [&](const char* name) -> const Bein* {
+        for (const Bein& b : z.knochen) if (tfu::Utf8(std::wstring(b.n->GetName())) == name) return &b;
+        return nullptr;
+    };
+    auto feld = [](const Matrix3& m, float f[16]) {
+        for (int r = 0; r < 4; ++r) {
+            const Point3 q = m.GetRow(r);
+            f[r * 4] = q.x; f[r * 4 + 1] = q.y; f[r * 4 + 2] = q.z; f[r * 4 + 3] = r == 3 ? 1.0f : 0.0f;
+        }
+    };
+    auto crc = [](const Bein* b) { return static_cast<uint32_t>(std::strtoul(NodeProp(b->n, _T("tfu2_crc")).c_str(), nullptr, 16)); };
+    size_t n = 0;
+    for (const auto& u : kUmhaengen) {
+        const Bein *hilf = finde(u[0]), *bein = finde(u[1]);
+        if (hilf == nullptr || bein == nullptr || hilf->n->GetParentNode() != bein->n) continue;
+        float rh[16], rb[16];
+        feld(hilf->ruhe, rh);
+        feld(bein->ruhe, rb);
+        if (tfu::HilfsspurAnsBein(c, crc(hilf), crc(bein), rh, rb)) ++n;
+    }
+    return n;
 }
 
 size_t Passend(const tfu::AnimClip& c, const ZielSkelett& z) {
@@ -854,7 +1074,7 @@ std::vector<const tfu::AnimSpur*> SpurenJeKnochen(const tfu::AnimClip& c, const 
     std::vector<const tfu::AnimSpur*> aus(z.knochen.size(), nullptr);
     for (const tfu::AnimSpur& s : c.spuren) {
         const auto it = z.nachCrc.find(s.crc);
-        if (it != z.nachCrc.end() && !s.keys.empty()) aus[it->second] = &s;
+        if (it != z.nachCrc.end() && !s.keys.empty() && !z.knochen[it->second].daten) aus[it->second] = &s;
     }
     return aus;
 }
@@ -1030,6 +1250,8 @@ bool WendeAnimationAn(const tfu::Pakete& p, const std::string& animPfad, bool wu
         Log("%s", b);
         return false;
     }
+    const size_t gewandelt = WandleHilfsspuren(c, z);
+    if (gewandelt) Log("%zu Hilfsspuren von der Huefte auf den Oberschenkel umgerechnet", gewandelt);
     if (GetFrameRate() != 30) SetFrameRate(30);
     const int tpf = GetTicksPerFrame();
     const float mass = Massstab();
@@ -1092,6 +1314,7 @@ bool WendeFolgeAn(const tfu::Pakete& p, const std::vector<std::string>& pfade, i
         tfu::AnimClip c;
         if (!p.Lies(pfad, roh, fehler) || !c.Lies(roh, fehler)) { ++kaputt; Log("nicht lesbar %s: %s", pfad.c_str(), fehler.c_str()); continue; }
         if (!PasstClip(c, z)) { ++unpassend; continue; }
+        WandleHilfsspuren(c, z);
         namen.push_back(tfu::OhneEndung(tfu::Blatt(pfad)));
         clips.push_back(std::move(c));
     }

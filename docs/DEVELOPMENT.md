@@ -17,13 +17,13 @@ as `tfudump.exe` (`cmake -S . -B build_tool -A x64 -DTFU2_BUILD_TOOL=ON`):
 
     tfudump <game folder> list | model <name> | anim <path> [n] | materials <name>
                           checkanims | checkmodels | fit <name> | stretch <name>
-                          animhash | texture <path> <dir> [normal]
+                          animhash | texture <path> <dir> [normal] | weapons [name]
 
 The game folder can be either game. `checkanims` decodes all animation files
 (TFU2 6 516, TFU1 5 007), `checkmodels` all models. `animhash` prints a checksum over
 every decoded value (compare before/after decoder changes), `stretch` lists a
 character's own clips that change bone lengths by more than 15 % (clips of another
-rig).
+rig). `weapons` lists every character's weapons with bone, model, blade and colour.
 
 Source layout: `src/tfu_*` is the reader (no Max SDK), `src/tfu2import_*` the plugin,
 `src/tfu2_ui.h` the window styling, `vendor/` miniz (gzip/PNG) and bcdec (DXT).
@@ -93,7 +93,9 @@ A character has `Info`, `Geometry/Model`, `Materials`, `Skeleton`, and per sub-m
   matrices, row vectors (row 3 = translation), metres, Y up. Local rotation =
   R(q) transposed. BoneCRCs are a hash of the bone name (not standard CRC32/FNV);
   all humanoids share the same bone names. Some skeletons have several roots
-  (`root[0]` plus `shape_0…n`).
+  (`root[0]` plus `shape_0…n` and `frame`). These extra roots carry no skin and no
+  children: TFU2 stores the facial controls and the frame counter in their translation
+  (`frame` moves 1 m per frame). The importer creates them but leaves them at rest.
 * **Vertex declaration:** D3D9; usage stored as the bit `1 << D3DDECLUSAGE`
   (1 position, 2 weights, 4 indices, 8 normal, 32 UV, 64 tangent, 128 binormal,
   1024 colour). Weights and indices are D3DCOLOR, byte i pairs with byte i; an index
@@ -102,6 +104,10 @@ A character has `Info`, `Geometry/Model`, `Materials`, `Skeleton`, and per sub-m
   `VertexData` uses the buffer of the k-th PlatformGeometry (common in level models).
 * Primitive type 5 = triangle strip (degenerate triangles as seams), 4 = list.
   UV V points down (D3D).
+* A sub-mesh uses only part of its buffer, so vertices are renumbered in order of first
+  use. The vertex arrays must be re-sorted even when no vertex is dropped (up to 0.3.2
+  they were not: 1 478 of the meshes of both games had wrong triangles, among them the
+  faces of Starkiller, Juno and Kota in TFU2).
 
 ## Animations
 
@@ -132,6 +138,13 @@ u16 key count, u8 f0, u8 f1. Key-time lists are shared between tracks and padded
 **f0:** high nibble rotation, low nibble translation; for 0x3C/0x28 a mask `1xyz`
 of the stored channels (missing channels are 0).
 
+**Helper bones on the thigh** (`holster[0/1]`, `l/rUpperLegWeight[0]`): the model hangs
+them on the hips, but which parent a *track* refers to depends on the clip. TFU1 clips
+(also those reused in TFU2) are relative to the thigh, clips made for TFU2 to the hips.
+The clip tells: `UpperLegWeight[0]` is either at (0, 0, 0) or at
+(±0.105, −0.073, 0.001), nothing in between in 11 714 clips; without that track it is an
+old clip. The bind pose is no help – some models (Sion, wampa, ewok, Gorog) never set it.
+
 Values are full **local** rotations/translations. A missing channel means the bind
 pose of the model – that is how one clip fits characters of different proportions.
 
@@ -150,14 +163,61 @@ Verified against 56 clips the game also ships as Maya XML: largest difference
   (giant), `_gb_`, `_td_`, `_am_`, `_ds_` … Finisher and saber-lock chore sets list
   both participants; the opponent's clips share bone names but not bone lengths.
 
+## Weapons
+
+Weapons are models of their own (`…/Handheld/…`), attached at run time:
+
+* TFU1: `<ActorWeaponDef>` (`mWeaponActorFile`, `mWeaponEquipBone`) in the character's
+  actor or in the `*.aiabilities.xml` it names.
+* TFU2: `<weapons_asset>` in the actor → `*.weapons.xml` (`MeleeWeapon`, `RangedWeapon`:
+  `mWeaponActorFile`, `mWeaponEquipBoneCRC` – a bone name despite the tag).
+* Player characters: `Jedi_LightSaber_Hilt_Actor`, right hand; with
+  `Jedi_LightSaber_Dual_Saber` = 1 a second one in the left.
+* Missing values are inherited through `mKeyBaseActor`. Many enemy models double as
+  player costumes (`playerStormtrooper` …) – the character's own actor wins, so a
+  stormtrooper carries the E-11 and not Starkiller's sabers.
+* One weapon per hand is loaded, the first one listed (the default weapon).
+
+A weapon sits on `rWeapon[0]` / `lWeapon[0]` without an offset. If the list names a
+marker of the character instead of a bone (dark trooper: `BladeAttachPoint`), that
+marker's bone, position and rotation apply.
+
+**Blade:** from marker `saber_start` to `saber_end` of the weapon actor (along +Y, about
+0.15 → 1.0 m). Hilts without them have a motion trail marker: position, direction = its
++Y after rotation, length = `mTrailWidth`, starting where the hilt ends. A trail that
+starts far behind the hilt is a double blade (Maul). The characters' own markers
+`saber_1_` … `saber_3_` on `rWeapon[0]` lie on the same axis. `mIsLightSaber` does not
+mean lightsaber – electrostaff and ewok spear have it too. Colour: name in `mFXOn` /
+`mTrailEffect`.
+
+## Material fallbacks
+
+Tried in this order, each only when no colour texture was found before: the actor's
+mapping, a `.material` of the character folder with the same ending, the material
+embedded in the GTO; then other actors that map the same GTO material (copies without
+an actor of their own), a `.material` in the folder with the same part letter
+(`RebelCommandoA` → `rebelGuerillaA_mat`), the same name elsewhere (without `cine_`),
+the material name in the GTO itself, and the embedded material with the in-game version
+of its textures (`marisBroodHead_d` → `marisBroodHead_game_d`; the high-resolution
+cut-scene textures were never shipped).
+
 ## 3ds Max side
 
 * Axes: game (x, y, z) → Max (x, −z, y) at the root only; scale 1 m = 39.37 units
   (`EinheitenJeMeter=` in `%LOCALAPPDATA%\TFU2Import\einstellungen.txt`).
 * The model's `root[0]` is turned −90° about Y; the whole character (bones and
   vertices) is rotated by the inverse so it faces the front view (−Y).
-* `holster[0/1]` and `l/rUpperLegWeight[0]` hang on the hips in the model but on the
-  thigh in the animation data – re-parented to the thigh.
+* `holster[0/1]` and `l/rUpperLegWeight[0]` are re-parented to the thigh: many clips
+  have no track for them, then they must follow the leg. Tracks relative to the hips
+  are converted (keys of both tracks).
+  World matrices are set in the order of the Max hierarchy, not of the file: in six TFU2
+  models (Leia, Juno, concubines) the helper comes before its thigh and would be dragged
+  along by 13.9 cm.
+* A bone resting exactly at 90° (gimbal lock: `rWeapon[0]` of the TFU1 stormtrooper,
+  `holster[2]`) loses up to 0.8° in Max's default Euler controller; such a bone gets a
+  quaternion controller instead.
+* Weapons are skinned to their one bone like every other mesh. Blade: white core
+  (radius 12 mm) and additive glow (30 mm) in the saber colour.
 * Every node carries `tfu2_id` (one per import) and `tfu2_figur`; bones also
   `tfu2_crc` and `tfu2_rest` (local bind pose in game space).
 * Normals from the file as explicit normals; Standard material with diffuse (DDS),
@@ -173,6 +233,7 @@ Verified against 56 clips the game also ships as Maya XML: largest difference
 ## Known limits
 
 * Capes and cloth are simulated in the game and are not part of the clips.
-* Lightsabers and weapons (`Game/Disc/Handheld/…`) are not attached yet.
+* Only the default weapon of each hand is loaded; thrown weapons in the air, effects and
+  sounds are not.
 * Facial morphs (`shape_N`, `morph[N]` tracks) and cut-scene cameras are not imported.
 * The meaning of the `_SIRA` / `_SGTA` texture channels is not known yet.

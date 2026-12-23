@@ -7,6 +7,7 @@
 //    tfudump <spielordner> checkanims           alle Animationen dekodieren
 //    tfudump <spielordner> checkmodels          alle Modelle lesen
 //    tfudump <spielordner> materials <name>     Materialien und Texturen einer Figur
+//    tfudump <spielordner> weapons [name]      Waffen je Figur, Klingen und was fehlt
 //    tfudump <spielordner> texture <pfad> <ziel> [normal]
 //    tfudump <spielordner> stretch <name>       eigene Clips, die Knochenlaengen > 15 % aendern
 //    tfudump <spielordner> animhash             Pruefsumme ueber alle dekodierten Werte
@@ -19,6 +20,7 @@
 #include "tfu_katalog.h"
 #include "tfu_model.h"
 #include "tfu_pak.h"
+#include "tfu_waffen.h"
 
 #include <algorithm>
 #include <array>
@@ -483,6 +485,39 @@ int wmain(int argc, wchar_t** argv) {
             else ++gut;
         }
         std::printf("CHARACTER %s  ok %zu  stretched %zu\n", f->name.c_str(), gut, schlecht);
+        return 0;
+    }
+    if (befehl == "weapons") {
+        size_t mit = 0, zahl = 0, fehlt = 0;
+        for (const FigurEintrag& f : k.figuren) {
+            if (!f.skelett || (!arg3.empty() && Klein(f.name) != Klein(arg3))) continue;
+            std::vector<std::string> prot;
+            const std::vector<WaffeEintrag> l = WaffenDer(p, f, &prot);
+            if (!l.empty()) ++mit;
+            std::vector<uint8_t> roh;
+            GtoDatei g;
+            Modell m;
+            std::string fe;
+            if (!p.Lies(f.gto, roh, fe) || !g.Lies(roh, fe) || !m.Lies(g, fe)) continue;
+            for (const WaffeEintrag& w : l) {
+                ++zahl;
+                Modell wm;
+                std::vector<Klinge> kl;
+                const bool ok = LadeWaffe(p, w, wm, kl, fe);
+                size_t v = 0, ohne = 0;
+                for (const Teilmesh& t : wm.meshes) v += t.Vertices();
+                const auto mat = LoeseMaterialien(p, AlsFigur(p, w), wm.materialien, nullptr, &wm.materialDaten);
+                for (const Teilmesh& t : wm.meshes) { const auto it = mat.find(t.material); if (it == mat.end() || it->second.farbe.empty()) ++ohne; }
+                if (!ok || m.KnochenNachName(w.knochen) < 0) ++fehlt;
+                std::printf("WEAPON %-34s %-14s%s %-34s model %-30s %5zu verts %zu meshes, %zu without colour map", f.name.c_str(), w.knochen.c_str(),
+                            m.KnochenNachName(w.knochen) < 0 ? " NO BONE" : "", Blatt(w.actor).c_str(), Blatt(w.gto).c_str(), v, wm.meshes.size(), ohne);
+                for (const Klinge& b : kl)
+                    std::printf("  | blade %s (%.3f %.3f %.3f)-(%.3f %.3f %.3f)", w.farbName.c_str(), b.von[0], b.von[1], b.von[2], b.bis[0], b.bis[1], b.bis[2]);
+                std::printf("%s%s\n", ok ? "" : "  ERROR ", ok ? "" : fe.c_str());
+            }
+            for (const std::string& z : prot) std::printf("NOTE   %-34s %s\n", f.name.c_str(), z.c_str());
+        }
+        std::printf("WEAPONS %zu characters with %zu weapons, %zu cannot be attached\n", mit, zahl, fehlt);
         return 0;
     }
     if (befehl == "materials") {

@@ -19,8 +19,8 @@
 #include <string>
 #include <vector>
 
-#define TFU2IMPORT_VERSION      302
-#define TFU2IMPORT_VERSION_STR  _T("0.3.2")
+#define TFU2IMPORT_VERSION      400
+#define TFU2IMPORT_VERSION_STR  _T("0.4.0")
 
 // Einmalig gezogen, nie wieder aendern.
 #define TFU2IMPORT_SCENE_CLASS_ID  Class_ID(0x4c1e7b93, 0x2a6f0d58)
@@ -50,6 +50,7 @@ int AktivesSpiel();
 struct ImportOptionen {
     bool texturen = true;
     bool skin = true;
+    bool waffen = true;        // Waffen der Figur in die Hand, Lichtschwerter mit Klinge
 };
 
 // Figur importieren; bericht = Zusammenfassung fuer den Anwender.

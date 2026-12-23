@@ -2,7 +2,8 @@
 
 Import characters and animations from **Star Wars: The Force Unleashed** and
 **Star Wars: The Force Unleashed II** (PC) straight from the game files into 3ds Max:
-skeleton, skinned meshes, materials with textures, and animations.
+skeleton, skinned meshes, materials with textures, weapons in the hand – lightsabers
+with their blade – and animations.
 
 > **Disclaimer:** unofficial, free fan project. It is **not** made by, affiliated with,
 > endorsed or sponsored by Lucasfilm Ltd., LucasArts, The Walt Disney Company, Aspyr
@@ -10,7 +11,7 @@ skeleton, skinned meshes, materials with textures, and animations.
 > The Walt Disney Company; 3ds Max is a trademark of Autodesk. **No game data is
 > included** – the plugin reads the files of your own installation of the game.
 
-Version 0.3.2 – for **3ds Max 2016 to 2027** (Windows 10/11, 64-bit).
+Version 0.4.0 – for **3ds Max 2016 to 2027** (Windows 10/11, 64-bit).
 Up to 0.3.0 the plugin was called *TFU2 Import* (menu *TFU2 Tool*); updating replaces
 it, settings are kept.
 
@@ -43,6 +44,11 @@ Menu **TFU Tool** with two windows (or *File → Import* and pick `SWTFU.exe` /
   libraries) or picked with *Browse*. Tabs *Starkiller*, *Characters*,
   *Creatures + droids*, *Other*, *All*; *Static parts* also lists rigid pieces without
   a skeleton. Double-click or *Import*. Characters face the front view (−Y).
+  * *Weapons* (default on) also loads what the game puts into the character's hands:
+    lightsaber hilts with a lit blade in the game's colour and length (two for
+    Starkiller in TFU 2, Maris Brood's tonfas, Maul's double blade), blasters, staffs,
+    shields … They are skinned to the weapon bone and sit on their own layer
+    `<character> - weapons`.
 * **TFU Animations** – pick the character in the scene, then a clip. The window
   uses the game the character comes from, so TFU 1 and TFU 2 characters can share a
   scene:
@@ -72,7 +78,11 @@ textures (normal maps are converted from DXT5nm to regular RGB PNGs).
   Vader's cape is stored laid out flat (the start shape of the simulation), so it
   sticks out once he moves.
 * Juno Eclipse has a single clip in *The Force Unleashed* – her cut-scenes are videos.
-* Lightsabers and weapons are not attached yet.
+* Saber colours come from the game files. Hilts whose colour is chosen in the game by a
+  crystal get the crystal the game starts with (red for Starkiller) or, where the files
+  name none, the colour known from the films.
+* A few leftover test models and high-resolution cut-scene models refer to textures
+  that were never shipped; they use the in-game versions where those exist.
 * Facial morphs and cut-scene cameras are not imported.
 
 ## Building from source

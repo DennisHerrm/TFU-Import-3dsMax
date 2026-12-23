@@ -2,7 +2,8 @@ TFU Import for 3ds Max 2016-2027
 =================================
 
 Characters and animations from Star Wars: The Force Unleashed and
-The Force Unleashed II (PC) in 3ds Max: skeleton, skinned meshes, materials with textures, animations.
+The Force Unleashed II (PC) in 3ds Max: skeleton, skinned meshes, materials
+with textures, weapons and lightsabers, animations.
 
 Install
   1. Extract the whole ZIP.

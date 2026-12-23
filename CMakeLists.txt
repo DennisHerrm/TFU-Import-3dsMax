@@ -38,6 +38,7 @@ set(TFU2_LESER
     src/tfu_model.h src/tfu_model.cpp
     src/tfu_anim.h src/tfu_anim.cpp
     src/tfu_katalog.h src/tfu_katalog.cpp
+    src/tfu_waffen.h src/tfu_waffen.cpp
     vendor/miniz/miniz.c vendor/miniz/miniz_tinfl.c
     vendor/miniz/miniz_tdef.c vendor/miniz/miniz_zip.c)
 
@@ -48,7 +49,7 @@ if(MSVC)
     target_compile_options(tfuleser PRIVATE /EHsc /utf-8)
     set_source_files_properties(vendor/miniz/miniz.c vendor/miniz/miniz_tinfl.c
         vendor/miniz/miniz_tdef.c vendor/miniz/miniz_zip.c PROPERTIES COMPILE_FLAGS "/W0")
-    set_source_files_properties(src/tfu_pak.cpp src/tfu_gto.cpp src/tfu_model.cpp src/tfu_anim.cpp
+    set_source_files_properties(src/tfu_pak.cpp src/tfu_gto.cpp src/tfu_model.cpp src/tfu_anim.cpp src/tfu_waffen.cpp
         PROPERTIES COMPILE_FLAGS "/W4")
 endif()
 

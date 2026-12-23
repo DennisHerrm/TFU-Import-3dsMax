@@ -238,14 +238,22 @@ bool Modell::Lies(const GtoDatei& g, std::string& fehler) {
                 }
             }
             // Nur die benutzten Vertices behalten (geteilte Puffer enthalten alle Teilmeshes).
+            // Die Felder werden IMMER mit umsortiert, sobald sich eine Nummer aendert: die
+            // Dreiecke tragen danach die neuen Nummern, auch wenn kein Vertex wegfaellt.
+            // (Bis 0.3.2 nur bei wegfallenden Vertices - die Koepfe mit Gesichts-Morphs
+            // kamen deshalb als Knaeuel an.)
             {
                 std::vector<int64_t> neu(nv, -1);
                 size_t zahl = 0;
+                bool verschoben = false;
                 for (uint32_t& i : m.dreiecke) {
-                    if (neu[i] < 0) neu[i] = static_cast<int64_t>(zahl++);
+                    if (neu[i] < 0) {
+                        if (i != zahl) verschoben = true;
+                        neu[i] = static_cast<int64_t>(zahl++);
+                    }
                     i = static_cast<uint32_t>(neu[i]);
                 }
-                if (zahl < nv) {
+                if (zahl < nv || verschoben) {
                     auto verdichte = [&](auto& feld, size_t breite) {
                         if (feld.empty()) return;
                         auto alt = feld;

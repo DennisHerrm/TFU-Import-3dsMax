@@ -58,4 +58,24 @@ struct AnimClip {
     bool Lies(const std::vector<uint8_t>& d, std::string& fehler);
 };
 
+// ------------------------------------------------------------
+//  Hilfsspuren am Oberschenkel (holster[0/1], l/rUpperLegWeight[0])
+//
+//  Auf welchen Elternknochen sich diese vier Spuren beziehen, haengt am Clip:
+//    Clips aus TFU1 (auch die in TFU2 uebernommenen)   Oberschenkel
+//    Clips aus TFU2 ("TFU2_...", neue "igc_...")        Huefte
+//  Der Clip verraet es selbst: UpperLegWeight[0] steht entweder auf dem Bein,
+//  also bei (0, 0, 0), oder fest bei (+-0.105, -0.073, 0.001) an der Huefte
+//  (11.714 Clips gemessen, dazwischen liegt nichts). Ohne diese Spur ist es ein
+//  alter Clip. Die Ruhelage der Figur taugt nicht dafuer: bei Sion, Wampa,
+//  Ewok und Gorog sind die Hilfsknochen im Modell nicht gesetzt.
+// ------------------------------------------------------------
+bool HilfsspurenAnHuefte(const AnimClip& c);
+
+// Eine Spur, die sich auf die Huefte bezieht, auf das Bein umrechnen:
+// L(Bein) = L(Huefte) * Inverse(Bein), mit den Keys beider Spuren.
+// ruheHilf: Ruhelage des Hilfsknochens am Bein, ruheBein: Ruhelage des Beins
+// an der Huefte (4x4, Zeilenvektoren). false = der Clip hat die Spur nicht.
+bool HilfsspurAnsBein(AnimClip& c, uint32_t crcHilf, uint32_t crcBein, const float ruheHilf[16], const float ruheBein[16]);
+
 } // namespace tfu
