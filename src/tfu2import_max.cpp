@@ -18,6 +18,7 @@
 #include "tfu_gto.h"
 #include "tfu_model.h"
 #include "tfu_waffen.h"
+#include "schnelle_keys.h"
 
 #include <MeshNormalSpec.h>
 #include <iskin.h>
@@ -548,9 +549,14 @@ bool BaueSkin(Interface* ip, INode* node, const tfu::Teilmesh& t, const Skelett&
     if (mod == nullptr || imp == nullptr) return false;
     Interface7* ip7 = GetCOREInterface7();
     if (ip7 == nullptr || ip7->AddModifier(*node, *mod) != Interface7::kRES_SUCCESS) return false;
+    // Erst auswerten, dann die Bones anmelden, den letzten Vertex zuerst: sonst rechnet Skin fuer alle Vertices
+    // Huellengewichte aus, die gleich ueberschrieben werden
+    const bool alt = schnellkeys::AlterWeg();
+    if (!alt) node->EvalWorldState(ip->GetTime());
     for (int b : benutzt) imp->AddBoneEx(s.knoten[static_cast<size_t>(b)], FALSE);
-    node->EvalWorldState(ip->GetTime());
-    for (size_t v = 0; v < nv; ++v) {
+    if (alt) node->EvalWorldState(ip->GetTime());
+    for (size_t z = 0; z < nv; ++z) {
+        const size_t v = alt ? z : (z == 0 ? nv - 1 : z - 1);
         Tab<INode*> bones;
         Tab<float> w;
         for (int k = 0; k < 4; ++k) {
@@ -1141,9 +1147,7 @@ Ausrichtung RichteAus(const ZielSkelett& z, const std::vector<const tfu::AnimSpu
 }
 
 // Keys setzen mit fortlaufendem Quaternion-Vorzeichen.
-struct KeySetzer {
-    Control* rot = nullptr;
-    Control* pos = nullptr;
+struct KeySetzer : schnellkeys::KnochenSpur {
     bool wurzel = false;
     float mass = 1.0f;
     Quat vorher;
@@ -1159,8 +1163,8 @@ struct KeySetzer {
         }
         erster = false;
         vorher = q;
-        rot->SetValue(t, &q, 1, CTRL_ABSOLUTE);
-        pos->SetValue(t, &p, 1, CTRL_ABSOLUTE);
+        Rot(t, q);
+        Pos(t, p);
         ++keys;
     }
 };
@@ -1265,7 +1269,7 @@ bool WendeAnimationAn(const tfu::Pakete& p, const std::string& animPfad, bool wu
     for (size_t i = 0; i < z.knochen.size(); ++i) {
         const Bein& b = z.knochen[i];
         KeySetzer ks;
-        if (!FrischeController(ip, b.n, ks.rot, ks.pos)) continue;
+        if (!ks.Beginne(ip, b.n, false)) continue;
         ks.wurzel = b.istWurzel;
         ks.mass = mass;
         ks.Setze(0, b.ruhe);                   // Grundwert (ohne Animationsmodus: kein Key)
@@ -1273,9 +1277,9 @@ bool WendeAnimationAn(const tfu::Pakete& p, const std::string& animPfad, bool wu
         const tfu::AnimSpur* s = spuren[i];
         if (s == nullptr) continue;
         ++mitKeys;
-        AnimateOn();
+        ks.Sammle();
         for (size_t k = 0; k < s->keys.size(); ++k) ks.Setze(static_cast<TimeValue>(s->keys[k]) * tpf, LokalBei(b, s, k, wurzelBewegung, &aus, i));
-        AnimateOff();
+        ks.Schreibe(tpf);
         keys += ks.keys;
         flips += ks.flips;
     }
@@ -1346,16 +1350,17 @@ bool WendeFolgeAn(const tfu::Pakete& p, const std::vector<std::string>& pfade, i
     theHold.Suspend();
     ip->DisableSceneRedraw();
     ip->ProgressStart(_T("TFU: loading animations into the timeline"), TRUE, KeinFortschritt, nullptr);
+    schnellkeys::Fortschritt fortschritt;
     SuspendAnimate();
     for (size_t i = 0; i < z.knochen.size() && !abgebrochen; ++i) {
         const Bein& b = z.knochen[i];
         KeySetzer ks;
-        if (!FrischeController(ip, b.n, ks.rot, ks.pos)) continue;
+        if (!ks.Beginne(ip, b.n, false)) continue;
         ks.wurzel = b.istWurzel;
         ks.mass = mass;
         ks.Setze(0, b.ruhe);
         ks.keys = 0;
-        AnimateOn();
+        ks.Sammle();
         ks.Setze(0, b.ruhe);                                  // Bild 0: Bindepose
         for (size_t c = 0; c < clips.size(); ++c) {
             const TimeValue a = plan[c].start * tpf, e = plan[c].ende * tpf;
@@ -1374,11 +1379,10 @@ bool WendeFolgeAn(const tfu::Pakete& p, const std::vector<std::string>& pfade, i
             }
             if (a + static_cast<TimeValue>(s->keys[n - 1]) * tpf < e) ks.Setze(e, LokalBei(b, s, n - 1, wurzelBewegung, &ausr[c], i));
         }
-        AnimateOff();
+        ks.Schreibe(tpf);
         keys += ks.keys;
         flips += ks.flips;
-        ip->ProgressUpdate(static_cast<int>(100.0 * static_cast<double>(i + 1) / static_cast<double>(z.knochen.size())), FALSE);
-        if (ip->GetCancel()) abgebrochen = true;
+        if (fortschritt.Weiter(ip, i + 1, z.knochen.size())) abgebrochen = true;
     }
     ResumeAnimate();
     ip->ProgressEnd();
